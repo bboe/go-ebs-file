@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync/atomic"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -137,6 +138,14 @@ type File struct {
 	ebsclient EBSAPI
 	cache     Cache[string, []byte]
 	ctx       context.Context
+
+	// Concurrent read-ahead (opt-in via WithPrefetch). With the defaults below
+	// the reader behaves exactly as before: a single in-flight GetSnapshotBlock,
+	// no prefetching.
+	prefetchWindow int           // number of EBS blocks to fetch ahead on sequential access
+	sem            chan struct{} // bounds concurrent GetSnapshotBlock calls
+	group          flightGroup   // de-duplicates concurrent fetches of the same block
+	lastIndex      atomic.Int32  // last block index ReadAt advanced to (for sequential detection)
 }
 
 // NewFromConfig creates a new EBS from an existing aws.Config.
@@ -170,7 +179,7 @@ func (e EBS) WalkSnapshotBlocks(ctx context.Context, input *ebs.ListSnapshotBloc
 	return output, table, nil
 }
 
-func Open(snapID string, ctx context.Context, cache Cache[string, []byte], e EBSAPI) (*io.SectionReader, error) {
+func Open(snapID string, ctx context.Context, cache Cache[string, []byte], e EBSAPI, opts ...Option) (*io.SectionReader, error) {
 	input := &ebs.ListSnapshotBlocksInput{
 		SnapshotId: &snapID,
 	}
@@ -191,6 +200,14 @@ func Open(snapID string, ctx context.Context, cache Cache[string, []byte], e EBS
 		ebsclient:  e,
 		ctx:        ctx,
 	}
+	for _, opt := range opts {
+		opt(f)
+	}
+	if f.sem == nil {
+		// Default: one in-flight fetch, no prefetch — identical to prior behavior.
+		f.sem = make(chan struct{}, 1)
+	}
+	f.lastIndex.Store(-1)
 	return io.NewSectionReader(f, 0, f.Size()), nil
 }
 
@@ -224,18 +241,17 @@ func (f *File) ReadAt(p []byte, off int64) (n int, err error) {
 			continue
 		}
 
-		key := cacheKey(int64(index))
-		buf, ok := f.cache.Get(key)
-		if !ok {
-			buf, err = f.read(index, token)
-			if err != nil {
-				return n, err
-			}
-			f.cache.Add(key, buf)
+		buf, gerr := f.getBlock(index, token)
+		if gerr != nil {
+			return n, gerr
 		}
 		if len(buf) != int(f.blockSize) {
 			return n, fmt.Errorf("invalid block size: len(buf): %d != f.blockSize: %d", len(buf), f.blockSize)
 		}
+
+		// Kick off read-ahead for the blocks after this one. No-op unless
+		// prefetch is enabled and we have advanced to a new block.
+		f.prefetchAhead(index)
 
 		copied := copy(p[n:], buf[dataOffset:dataOffset+int32(readable)])
 		n += copied
