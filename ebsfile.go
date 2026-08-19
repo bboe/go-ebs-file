@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync"
 	"sync/atomic"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -142,10 +143,21 @@ type File struct {
 	// Concurrent read-ahead (opt-in via WithPrefetch). With the defaults below
 	// the reader behaves exactly as before: a single in-flight GetSnapshotBlock,
 	// no prefetching.
-	prefetchWindow int           // number of EBS blocks to fetch ahead on sequential access
-	sem            chan struct{} // bounds concurrent GetSnapshotBlock calls
-	group          flightGroup   // de-duplicates concurrent fetches of the same block
-	lastIndex      atomic.Int32  // last block index ReadAt advanced to (for sequential detection)
+	prefetchWindow   int           // max EBS blocks to fetch ahead on sequential access
+	prefetchGate     int32         // only read ahead after this many consecutive sequential blocks (0 = no gate)
+	prefetchAdaptive bool          // grow the effective window with the sequential run length
+	sem              chan struct{} // bounds concurrent GetSnapshotBlock calls
+	group            flightGroup   // de-duplicates concurrent fetches of the same block
+	lastIndex        atomic.Int32  // last block index ReadAt advanced to (for sequential detection)
+	seqRun           atomic.Int32  // current consecutive-sequential-block run length
+
+	// Over-fetch instrumentation (opt-in via EBS_PREFETCH_STATS).
+	stats           bool
+	demandFetches   atomic.Int64    // blocks fetched because the walker asked for them
+	prefetchFetches atomic.Int64    // blocks fetched speculatively by read-ahead
+	prefetchUsed    atomic.Int64    // prefetched blocks later consumed by a demand read
+	fetchMu         sync.Mutex      // guards prefetched
+	prefetched      map[int32]bool  // prefetched-but-not-yet-consumed block indices
 }
 
 // NewFromConfig creates a new EBS from an existing aws.Config.
@@ -203,11 +215,13 @@ func Open(snapID string, ctx context.Context, cache Cache[string, []byte], e EBS
 	for _, opt := range opts {
 		opt(f)
 	}
+	f.applyEnvOverrides()
 	if f.sem == nil {
 		// Default: one in-flight fetch, no prefetch — identical to prior behavior.
 		f.sem = make(chan struct{}, 1)
 	}
 	f.lastIndex.Store(-1)
+	f.startStats()
 	return io.NewSectionReader(f, 0, f.Size()), nil
 }
 
@@ -241,7 +255,7 @@ func (f *File) ReadAt(p []byte, off int64) (n int, err error) {
 			continue
 		}
 
-		buf, gerr := f.getBlock(index, token)
+		buf, gerr := f.getBlock(index, token, false)
 		if gerr != nil {
 			return n, gerr
 		}
